@@ -49,7 +49,7 @@ static int ReadEntitiesRaw(uintptr_t base, PlayerData* outBuf, int maxCount) {
             p.pos      = {cx, cy, cz};
             p.velocity = {0, 0, 0};
             p.eyePos   = {cx, cy + 1.62f, cz};
-            p.isPlayer = (type == 0);
+            p.isPlayer = true;;
             p.isTeam   = false;
             p.alive    = true;
             p.hp       = 20.0f;
