@@ -18,17 +18,50 @@ static std::unique_ptr<FishingAssist> g_assist;
 static bool g_imguiReady = false;
 static bool g_showMenu = true;
 
-// cache global pro UI ler
 std::vector<PlayerData> g_entityCache;
 std::mutex g_entityMutex;
 
 // ============================================================
-// Bridge que le o cache de entidades do GravityClient.dll
-//   GravityClient.dll + 0x26a8b8  = contagem (int)
-//   GravityClient.dll + 0x26a8c0  = array, stride 0x58 por entrada
-//     +0x0C / +0x10 / +0x14 = X/Y/Z centro
-//     +0x1C                = tipo (0 = player)
+// Leitura crua do cache do Gravity (sem objetos C++ com destrutor
+// dentro do __try -> evita C2712)
 // ============================================================
+static int ReadEntitiesRaw(uintptr_t base, PlayerData* outBuf, int maxCount) {
+    int n = 0;
+    __try {
+        int count = *(int*)(base + 0x26a8b8);
+        if (count <= 0 || count > maxCount) return 0;
+
+        for (int i = 0; i < count; i++) {
+            uintptr_t e = base + 0x26a8c0 + (uintptr_t)i * 0x58;
+            float cx = *(float*)(e + 0x0C);
+            float cy = *(float*)(e + 0x10);
+            float cz = *(float*)(e + 0x14);
+
+            // NaN check sem std::isfinite (evita chamada que gera unwind)
+            if (cx != cx || cy != cy || cz != cz) continue;
+            if (cx < -30000000.0f || cx > 30000000.0f) continue;
+            if (cz < -30000000.0f || cz > 30000000.0f) continue;
+
+            int type = *(int*)(e + 0x1C);
+
+            PlayerData p{};
+            p.actor    = (void*)e;
+            p.pos      = {cx, cy, cz};
+            p.velocity = {0, 0, 0};
+            p.eyePos   = {cx, cy + 1.62f, cz};
+            p.isPlayer = (type == 0);
+            p.isTeam   = false;
+            p.alive    = true;
+            p.hp       = 20.0f;
+
+            outBuf[n++] = p;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return 0;
+    }
+    return n;
+}
+
 class GravityBridge : public IGameBridge {
     uintptr_t base_ = 0;
     bool valid_ = false;
@@ -38,57 +71,25 @@ public:
         HMODULE h = GetModuleHandleA("GravityClient.dll");
         if (!h) return false;
         base_ = (uintptr_t)h;
-        __try {
-            int count = *(int*)(base_ + 0x26a8b8);
-            valid_ = (count >= 0 && count < 10000);
-        } __except (EXCEPTION_EXECUTE_HANDLER) { valid_ = false; }
-        return valid_;
+        valid_ = true;
+        return true;
     }
     bool isValid() const { return valid_; }
 
     void* getLocalPlayer() override { return nullptr; }
-    Vec3  getLocalPlayerPos() override { return {0,0,0}; }
-    Vec3  getLocalPlayerEyePos() override { return {0,0,0}; }
-    Vec3  getViewDir() override { return {1,0,0}; }
+    Vec3  getLocalPlayerPos() override { return {0, 0, 0}; }
+    Vec3  getLocalPlayerEyePos() override { return {0, 0, 0}; }
+    Vec3  getViewDir() override { return {1, 0, 0}; }
     bool  isUsingFishingRod() override { return false; }
 
     std::vector<PlayerData> getPlayers() override {
         std::vector<PlayerData> out;
-        if (!valid_) { 
-            std::lock_guard<std::mutex> lk(g_entityMutex);
-            g_entityCache = out;
-            return out;
+        if (valid_) {
+            PlayerData* buf = new PlayerData[2048];
+            int n = ReadEntitiesRaw(base_, buf, 2048);
+            if (n > 0) out.assign(buf, buf + n);
+            delete[] buf;
         }
-        __try {
-            int count = *(int*)(base_ + 0x26a8b8);
-            if (count <= 0 || count > 2048) {
-                std::lock_guard<std::mutex> lk(g_entityMutex);
-                g_entityCache = out;
-                return out;
-            }
-            for (int i = 0; i < count; i++) {
-                uintptr_t e = base_ + 0x26a8c0 + (uintptr_t)i * 0x58;
-                float cx = *(float*)(e + 0x0C);
-                float cy = *(float*)(e + 0x10);
-                float cz = *(float*)(e + 0x14);
-                if (!std::isfinite(cx) || !std::isfinite(cy) || !std::isfinite(cz)) continue;
-                if (std::fabs(cx) > 30000000 || std::fabs(cz) > 30000000) continue;
-
-                int type = *(int*)(e + 0x1C);
-
-                PlayerData p;
-                p.actor    = (void*)e;
-                p.pos      = {cx, cy, cz};
-                p.velocity = {0, 0, 0};
-                p.eyePos   = {cx, cy + 1.62f, cz};
-                p.isPlayer = (type == 0);
-                p.isTeam   = false;
-                p.alive    = true;
-                p.hp       = 20;
-                out.push_back(p);
-            }
-        } __except (EXCEPTION_EXECUTE_HANDLER) { out.clear(); }
-
         {
             std::lock_guard<std::mutex> lk(g_entityMutex);
             g_entityCache = out;
@@ -159,13 +160,18 @@ static HRESULT __stdcall HookPresent(IDXGISwapChain* sc, UINT sync, UINT flags) 
 
 static bool InitPresentHook() {
     DXGI_SWAP_CHAIN_DESC sd{};
-    sd.BufferCount = 1; sd.BufferDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    sd.BufferCount = 1;
+    sd.BufferDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
     sd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
     sd.OutputWindow = GetForegroundWindow();
-    sd.SampleDesc.Count = 1; sd.Windowed = TRUE; sd.SwapEffect = DXGI_SWAP_EFFECT_DISCARD;
+    sd.SampleDesc.Count = 1;
+    sd.Windowed = TRUE;
+    sd.SwapEffect = DXGI_SWAP_EFFECT_DISCARD;
 
-    IDXGISwapChain* sc=nullptr; ID3D11Device* dev=nullptr;
-    ID3D11DeviceContext* ctx=nullptr; D3D_FEATURE_LEVEL fl;
+    IDXGISwapChain* sc = nullptr;
+    ID3D11Device* dev = nullptr;
+    ID3D11DeviceContext* ctx = nullptr;
+    D3D_FEATURE_LEVEL fl;
     HRESULT hr = D3D11CreateDeviceAndSwapChain(nullptr, D3D_DRIVER_TYPE_HARDWARE,
         nullptr, 0, nullptr, 0, D3D11_SDK_VERSION, &sd, &sc, &dev, &fl, &ctx);
     if (FAILED(hr) || !sc) return false;
@@ -174,6 +180,7 @@ static bool InitPresentHook() {
     void* presentAddr = vt[8];
     MH_CreateHook(presentAddr, &HookPresent, reinterpret_cast<LPVOID*>(&g_origPresent));
     MH_EnableHook(presentAddr);
+
     sc->Release(); dev->Release(); ctx->Release();
     return true;
 }
@@ -188,10 +195,9 @@ static DWORD WINAPI MainThread(LPVOID) {
 
     DWORD lastBeep = 0;
     while (true) {
-        if (!bridge->isValid()) bridge->init(); // tenta de novo se Gravity carregou depois
+        if (!bridge->isValid()) bridge->init();
         g_assist->onTick();
 
-        // beep quando player detectado (3s cooldown)
         int playersInCache = 0;
         {
             std::lock_guard<std::mutex> lk(g_entityMutex);
