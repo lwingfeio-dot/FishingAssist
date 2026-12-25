@@ -8,7 +8,6 @@
 #include <string>
 #include "fishing_assist.hpp"
 #include "ui.hpp"
-#include "scanner.hpp"
 #include "imgui.h"
 #include "imgui_impl_win32.h"
 #include "imgui_impl_dx11.h"
@@ -23,90 +22,72 @@ static bool g_showMenu = true;
 std::vector<PlayerData> g_entityCache;
 std::mutex g_entityMutex;
 
-static void* g_clientInstance = nullptr;
-static int   g_getLocalPlayerVft = -1;
+// ============================================================
+// Cache de entidades do GravityClient.dll
+//   + 0x26a8b8  = contagem (int)
+//   + 0x26a8c0  = array, stride 0x58 por entrada
+//       +0x0C / +0x10 / +0x14 = centro X / Y / Z
+// ============================================================
+static int ReadEntitiesRaw(uintptr_t base, PlayerData* outBuf, int maxCount) {
+    int n = 0;
+    __try {
+        int count = *(int*)(base + 0x26a8b8);
+        if (count <= 0 || count > maxCount) return 0;
 
-static const char* SIG_UPDATE_SCREEN =
-    "48 8B C4 48 89 58 ? 48 89 70 ? 55 57 41 54 41 55 41 56 41 57 48 8D 68 ? 48 81 EC ? ? ? ? 0F 29 70 ? 0F 29 78 ? 44 0F 29 40 ? 44 0F 29 48 ?";
-static const char* SIG_GET_LP_INDEX =
-    "49 8b 00 49 8b c8 48 8b 80 ? ? ? ? ff 15 ? ? ? ? 48 85 c0 0f 84 ? ? ? ? 48 8b c8";
-static const char* SIG_APPLY_TURN_DELTA =
-    "48 8b c4 48 89 58 70 48 89 78 55 54 41 54 41 55 41 56 41 57 48 8d 68 68 48 81 ec ? ? ? ? 0f 29 70 ? 0f 29 78 ? 44 0f 29 40 ? 44 0f 29 48 ?";
+        for (int i = 0; i < count; i++) {
+            uintptr_t e = base + 0x26a8c0 + (uintptr_t)i * 0x58;
+            float cx = *(float*)(e + 0x0C);
+            float cy = *(float*)(e + 0x10);
+            float cz = *(float*)(e + 0x14);
 
-// offsets (do init2130 / init2120; ajuste se o 26.71 mudou)
-static uintptr_t OFF_STATE_VEC = 0x350;
-static uintptr_t OFF_AABB      = 0x220;
-static uintptr_t OFF_LEVEL     = 0x230;
-static uintptr_t OFF_PLAYER_NAME = 0xCB8;
+            if (cx != cx || cy != cy || cz != cz) continue;
+            if (cx < -30000000.0f || cx > 30000000.0f) continue;
+            if (cz < -30000000.0f || cz > 30000000.0f) continue;
 
-template <typename T, typename... Args>
-static T CallVFunc(void* thisPtr, int index, Args... args) {
-    if (!thisPtr || index < 0) return T{};
-    void** vt = *(void***)thisPtr;
-    using Fn = T(__fastcall*)(void*, Args...);
-    Fn fn = (Fn)vt[index];
-    return fn(thisPtr, args...);
+            PlayerData p{};
+            p.actor    = (void*)e;
+            p.pos      = {cx, cy, cz};
+            p.velocity = {0, 0, 0};
+            p.eyePos   = {cx, cy + 1.62f, cz};
+            p.isPlayer = true;
+            p.isTeam   = false;
+            p.alive    = true;
+            p.hp       = 20.0f;
+            outBuf[n++] = p;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return 0;
+    }
+    return n;
 }
 
-// ---------- hook do updateScreenSizeVariables pra pegar o ClientInstance* ----------
-using UpdateScreenFn = void(__fastcall*)(void*, void*, void*, void*, void*);
-static UpdateScreenFn g_origUpdateScreen = nullptr;
+class GravityBridge : public IGameBridge {
+    uintptr_t base_ = 0;
+    bool valid_ = false;
 
-static void __fastcall HookUpdateScreen(void* thisPtr, void* a2, void* a3, void* a4, void* a5) {
-    if (thisPtr) g_clientInstance = thisPtr;
-    g_origUpdateScreen(thisPtr, a2, a3, a4, a5);
-}
-
-static void* GetLocalPlayer() {
-    if (!g_clientInstance || g_getLocalPlayerVft < 0) return nullptr;
-    return CallVFunc<void*>(g_clientInstance, g_getLocalPlayerVft);
-}
-
-static bool ReadVec3(uintptr_t addr, float& x, float& y, float& z) {
-    if (!ValidPtr(addr)) return false;
-    x = ReadMem<float>(addr);
-    y = ReadMem<float>(addr + 4);
-    z = ReadMem<float>(addr + 8);
-    return x == x && y == y && z == z;
-}
-
-class MinecraftBridge : public IGameBridge {
 public:
-    bool isValid() const { return g_clientInstance != nullptr; }
-
-    void* getLocalPlayer() override { return GetLocalPlayer(); }
-
-    Vec3 getLocalPlayerPos() override {
-        auto lp = (uintptr_t)GetLocalPlayer();
-        if (!lp) return {};
-        uintptr_t comp = ReadMem<uintptr_t>(lp + OFF_STATE_VEC);
-        if (!ValidPtr(comp)) return {};
-        float x, y, z;
-        if (!ReadVec3(comp, x, y, z)) return {};
-        return {x, y, z};
+    bool init() {
+        HMODULE h = GetModuleHandleA("GravityClient.dll");
+        if (!h) return false;
+        base_ = (uintptr_t)h;
+        valid_ = true;
+        return true;
     }
+    bool isValid() const { return valid_; }
 
-    Vec3 getLocalPlayerEyePos() override {
-        Vec3 p = getLocalPlayerPos();
-        return {p.x, p.y + 1.62f, p.z};
-    }
-
+    void* getLocalPlayer() override { return nullptr; }
+    Vec3 getLocalPlayerPos() override { return {}; }
+    Vec3 getLocalPlayerEyePos() override { return {}; }
     Vec3 getViewDir() override { return {1, 0, 0}; }
     bool isUsingFishingRod() override { return false; }
 
     std::vector<PlayerData> getPlayers() override {
         std::vector<PlayerData> out;
-        auto lp = (uintptr_t)GetLocalPlayer();
-        if (lp) {
-            Vec3 pos = getLocalPlayerPos();
-            PlayerData p{};
-            p.actor = (void*)lp;
-            p.pos = pos;
-            p.eyePos = {pos.x, pos.y + 1.62f, pos.z};
-            p.isPlayer = true;
-            p.alive = true;
-            p.hp = 20.0f;
-            out.push_back(p);
+        if (valid_) {
+            PlayerData* buf = new PlayerData[2048];
+            int n = ReadEntitiesRaw(base_, buf, 2048);
+            if (n > 0) out.assign(buf, buf + n);
+            delete[] buf;
         }
         {
             std::lock_guard<std::mutex> lk(g_entityMutex);
@@ -121,7 +102,9 @@ public:
     void forceFishingHookHit(void*, void*) override {}
 };
 
-// ---------- ImGui + Present hook (igual antes) ----------
+// ============================================================
+// ImGui + Present hook
+// ============================================================
 using PresentFn = HRESULT(__stdcall*)(IDXGISwapChain*, UINT, UINT);
 static PresentFn g_origPresent = nullptr;
 static ID3D11Device* g_dev = nullptr;
@@ -180,8 +163,8 @@ static bool InitPresentHook() {
     sd.OutputWindow = GetForegroundWindow();
     sd.SampleDesc.Count = 1; sd.Windowed = TRUE; sd.SwapEffect = DXGI_SWAP_EFFECT_DISCARD;
 
-    IDXGISwapChain* sc=nullptr; ID3D11Device* dev=nullptr;
-    ID3D11DeviceContext* ctx=nullptr; D3D_FEATURE_LEVEL fl;
+    IDXGISwapChain* sc = nullptr; ID3D11Device* dev = nullptr;
+    ID3D11DeviceContext* ctx = nullptr; D3D_FEATURE_LEVEL fl;
     HRESULT hr = D3D11CreateDeviceAndSwapChain(nullptr, D3D_DRIVER_TYPE_HARDWARE,
         nullptr, 0, nullptr, 0, D3D11_SDK_VERSION, &sd, &sc, &dev, &fl, &ctx);
     if (FAILED(hr) || !sc) return false;
@@ -195,32 +178,31 @@ static bool InitPresentHook() {
 }
 
 static DWORD WINAPI MainThread(LPVOID) {
-    HMODULE mc = GetModuleHandleA("Minecraft.Windows.exe");
-    if (!mc) mc = GetModuleHandleA(nullptr);
-
-    uintptr_t updateSig = ScanPattern(mc, SIG_UPDATE_SCREEN);
-    uintptr_t lpIndexSig = ScanPattern(mc, SIG_GET_LP_INDEX);
-    uintptr_t applyTurnSig = ScanPattern(mc, SIG_APPLY_TURN_DELTA);
-
-    if (lpIndexSig) {
-        int disp = ReadMem<int>(lpIndexSig + 9);
-        g_getLocalPlayerVft = disp / 8;
-    }
-
-    MH_Initialize();
-
-    if (updateSig) {
-        MH_CreateHook((void*)updateSig, &HookUpdateScreen,
-                      reinterpret_cast<LPVOID*>(&g_origUpdateScreen));
-        MH_EnableHook((void*)updateSig);
-    }
-    InitPresentHook();
-
-    auto bridge = std::make_unique<MinecraftBridge>();
+    auto bridge = std::make_unique<GravityBridge>();
+    bridge->init();
     g_assist = std::make_unique<FishingAssist>(bridge.get());
 
+    MH_Initialize();
+    InitPresentHook();
+
+    DWORD lastBeep = 0;
     while (true) {
+        if (!bridge->isValid()) bridge->init();
         g_assist->onTick();
+
+        int playersInCache = 0;
+        {
+            std::lock_guard<std::mutex> lk(g_entityMutex);
+            for (const auto& p : g_entityCache) if (p.isPlayer) playersInCache++;
+        }
+        if (playersInCache > 0 && g_assist->config().alertPlayers) {
+            DWORD now = GetTickCount();
+            if (now - lastBeep > 3000) {
+                Beep(800, 100);
+                lastBeep = now;
+            }
+        }
+
         if (GetAsyncKeyState(g_assist->config().toggleKey) & 0x8000) {
             g_assist->onKey(g_assist->config().toggleKey);
             Sleep(200);
